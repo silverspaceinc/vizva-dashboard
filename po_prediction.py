@@ -5,7 +5,9 @@ Used by the "PO Prediction" tab in Deep-Dive Analytics.
 Model : ExtraTreesClassifier (500 trees, depth 6) shipped in models/po_model.joblib
 X     : 17 count features + Technology_Code (ordinal over the 17-bucket taxonomy)
 y     : PO_Converted (1 = candidate received a PO)
-Scope : candidates with at least one row in the last N days (default 30);
+Scope : UK only — Location is fixed at 0 (the model was trained on UK + US rows,
+        but this deployment scores the UK dataset; there is no region selector).
+        Candidates = those with at least one row in the last N days (default 30);
         features are computed over their FULL history in the dataset.
 
 Feature rules are identical to the offline training pipeline (ml/build_features.py):
@@ -267,7 +269,10 @@ except Exception:                                            # pragma: no cover
 
 
 def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, bundle=None):
-    """Score every candidate active in the window → DataFrame + meta dict."""
+    """Score every candidate active in the window → DataFrame + meta dict.
+
+    location is fixed at 0 (UK) for this deployment; the API is left open for reuse.
+    """
     bundle = bundle or load_po_model()
     keys, start, end, fell_back = active_candidate_keys(df, window_days, anchor)
     feats = build_candidate_features(df, location=location)
@@ -301,17 +306,16 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
     import streamlit as st
 
     st.subheader("PO Prediction — candidates active in the last 30 days")
-    st.caption("Model: ExtraTreesClassifier (500 trees, depth 6) · 18 features · "
+    st.caption("UK only (Location = 0) · Model: ExtraTreesClassifier (500 trees, depth 6) · 18 features · "
                "CV ROC-AUC 0.771 · predicts P(candidate receives a PO). "
                "Features are computed over each candidate's full history; the window only selects *who* is scored.")
 
-    c1, c2, c3 = st.columns([1, 1, 2])
+    c1, c2 = st.columns([1, 3])
     with c1:
         window = st.selectbox("Window (days)", [7, 14, 30, 60, 90], index=[7, 14, 30, 60, 90].index(default_window),
                               key=key_prefix + "_window")
-    with c2:
-        loc_label = st.selectbox("Location encoding", ["UK (0)", "US (1)"], index=0, key=key_prefix + "_loc")
-    location = 0 if loc_label.startswith("UK") else 1
+    # Location is fixed: this deployment is UK-only (Location = 0 in the model).
+    location = 0
 
     try:
         bundle = load_po_model()
