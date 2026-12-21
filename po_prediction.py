@@ -1,0 +1,390 @@
+"""PO prediction — candidate-level feature builder + scorer for the Vizva dashboard.
+
+Used by the "PO Prediction" tab in Deep-Dive Analytics.
+
+Model : ExtraTreesClassifier (500 trees, depth 6) shipped in models/po_model.joblib
+X     : 17 count features + Technology_Code (ordinal over the 17-bucket taxonomy)
+y     : PO_Converted (1 = candidate received a PO)
+Scope : candidates with at least one row in the last N days (default 30);
+        features are computed over their FULL history in the dataset.
+
+Feature rules are identical to the offline training pipeline (ml/build_features.py):
+  * interview rows  = support_name in {Interview Support, Mock Interview}
+                      AND task_status == completed AND expert != Self
+  * assessment rows = support_name == Assessment Support AND completed AND expert != Self
+  * assessment type = keyword rules on feedback (Take Home > Technical > Behavioural;
+                      Both when both match; Unknown excluded)
+  * conversion      = any interview (same candidate + company, ANY status/any expert)
+                      dated within 0..45 days after the assessment
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "po_model.joblib"
+
+# ── Technology taxonomy (same 17 buckets, same ordering as training) ────────
+TECH_TAXONOMY = [
+    "DevOps, Cloud & Platform", "Data Analytics & BI", "Data Engineering", "Data Science & AI",
+    "Software Engineering", "QA & Test Engineering", "Business Analyst", "Finance & Banking Analysis",
+    "Cyber Security & SOC", "Marketing, Sales & BD", "Engineering (non-IT)", "Supply Chain & Operations",
+    "Project & Programme Mgmt", "ERP & CRM Platforms", "Product Management", "Healthcare & Other",
+    "Other / Unmapped",
+]
+TECH_CODE = {t: i for i, t in enumerate(sorted(TECH_TAXONOMY))}
+OTHER_TECH_CODE = TECH_CODE["Other / Unmapped"]
+
+FEATURES = ["Location", "Interviews", "Unique", "1st", "2nd", "3rd", "4th", "5th", "Screening",
+            "Tech/Coding", "Final", "Tech_Assmt", "Tech_conv", "Behav_Assmt", "Behav_conv",
+            "Assessments", "Converted", "Technology_Code"]
+
+FEATURE_LABELS = {
+    "Final": "Final / on-site rounds", "Interviews": "Completed interviews", "2nd": "2nd rounds",
+    "3rd": "3rd rounds", "Unique": "Unique company pairs", "Location": "Location (UK=0 / US=1)",
+    "Tech/Coding": "Tech / coding rounds", "1st": "1st rounds", "Screening": "Screening rounds",
+    "Tech_Assmt": "Technical assessments", "Converted": "Assessments converted", "Tech_conv": "Technical conversions",
+    "Behav_Assmt": "Behavioural assessments", "Behav_conv": "Behavioural conversions", "Assessments": "Total assessments",
+    "Technology_Code": "Technology (ordinal)", "4th": "4th rounds", "5th": "5th rounds",
+}
+
+BUCKETS = ["1st", "2nd", "3rd", "4th", "5th", "Screening", "Tech/Coding", "Other", "Final"]
+INTERVIEW_SUPPORTS = {"interview support", "mock interview"}
+CONV_WINDOW_DAYS = 45
+
+_TAKE_HOME = ["take-home", "take home", "takehome", "at home assessment", "home assessment"]
+_TECH = ["technical", "coding", "code", "codes", "programming", "sql", "python", "java", "hackerrank",
+         "codility", "algorithm", "data structure", "mcq", "mcqs", "test case", "skill-based",
+         "skill based", "numerical", "aptitude", "dsa", "machine learning"]
+_BEHAV = ["behavioural", "behavioral", "situational", "psychometric", "personality", "culture",
+          "competency", "competenc", "star", "motivational", "leadership"]
+_RX_TH = re.compile("|".join(re.escape(k) for k in _TAKE_HOME), re.I)
+_RX_TECH = re.compile("|".join(r"\b" + re.escape(k).replace(r"\ ", r"\s+") + r"\w*" for k in _TECH), re.I)
+_RX_BEH = re.compile("|".join(r"\b" + re.escape(k).replace(r"\ ", r"\s+") + r"\w*" for k in _BEHAV), re.I)
+
+
+def _round_bucket(r) -> str:
+    """Exactly the training rule (round_name trimmed/lowercased, priority order)."""
+    if r is None:
+        s = ""
+    else:
+        try:
+            if pd.isna(r):
+                s = ""
+            else:
+                s = str(r).strip().lower()
+        except (TypeError, ValueError):
+            s = str(r).strip().lower()
+    if s in {"1", "1.0", "1st"}:
+        return "1st"
+    if s in {"2", "2.0", "2nd"}:
+        return "2nd"
+    if s in {"3", "3.0", "3rd"}:
+        return "3rd"
+    if s in {"4", "4.0", "4th"}:
+        return "4th"
+    if s in {"5", "5.0", "5th"}:
+        return "5th"
+    if "screen" in s:
+        return "Screening"
+    if any(k in s for k in ("technical", "coding", "system design")):
+        return "Tech/Coding"
+    if any(k in s for k in ("final", "on site", "onsite")):
+        return "Final"
+    return "Other"
+
+
+def _classify_feedback(txt) -> str:
+    t = txt if isinstance(txt, str) else ""
+    if _RX_TH.search(t):
+        return "Take Home"
+    tech, beh = bool(_RX_TECH.search(t)), bool(_RX_BEH.search(t))
+    if tech and beh:
+        return "Both"
+    if tech:
+        return "Technical"
+    if beh:
+        return "Behavioural"
+    return "Unknown"
+
+
+def _mode_label(s):
+    vc = s.value_counts()
+    if vc.empty:
+        return None
+    return sorted(vc[vc == vc.max()].index.astype(str))[0]
+
+
+def _cand_key_series(df) -> pd.Series:
+    return (df["candidate_name"].astype("string").str.strip().str.lower()
+            .str.replace(r"\s+", " ", regex=True))
+
+
+def build_candidate_features(df, location: int = 0) -> pd.DataFrame:
+    """One row per candidate with the model features (+ descriptive columns).
+
+    df needs: candidate_name, support_name, task_status, round_name, expert_name,
+    date, feedback; optional company_canon / company_name / tech_canon.
+    """
+    need = ["candidate_name", "support_name", "task_status", "round_name", "expert_name", "date"]
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        raise ValueError("build_candidate_features: missing column(s): " + ", ".join(missing))
+
+    d = pd.DataFrame(index=df.index)
+    d["cand"] = df["candidate_name"].astype("string").str.strip().str.replace(r"\s+", " ", regex=True)
+    d["cand_raw"] = df["candidate_name"].astype("string").str.strip().str.lower()   # pre-collapse spelling (training key)
+    if "company_canon" in df.columns:
+        comp = df["company_canon"].astype("string")
+        if "company_name" in df.columns:
+            comp = comp.fillna(df["company_name"].astype("string"))
+    elif "company_name" in df.columns:
+        comp = df["company_name"].astype("string")
+    else:
+        comp = pd.Series(pd.NA, index=df.index, dtype="string")
+    d["comp"] = comp.str.strip().str.lower().str.replace(r"\s+", " ", regex=True).fillna("")
+    d["support"] = (df["support_name"].astype("string").str.strip().str.lower()
+                    .str.replace(r"\s+", " ", regex=True))
+    d["status"] = df["task_status"].astype("string").str.strip().str.lower()
+    d["round"] = df["round_name"].astype("string") if "round_name" in df.columns else pd.Series(pd.NA, index=df.index, dtype="string")
+    d["expert"] = df["expert_name"].astype("string").str.strip().str.lower()
+    d["date"] = pd.to_datetime(df["date"], errors="coerce")
+    d["feedback"] = df["feedback"] if "feedback" in df.columns else pd.Series(None, index=df.index, dtype="object")
+    if "tech_canon" in df.columns:
+        d["tech"] = df["tech_canon"].astype("string")
+    elif "candidate_technology" in df.columns:
+        d["tech"] = df["candidate_technology"].astype("string")
+    else:
+        d["tech"] = pd.Series(pd.NA, index=df.index, dtype="string")
+
+    d["is_self"] = d["expert"].eq("self").fillna(False).astype(bool)
+    d["cand_key"] = d["cand"].str.lower().str.replace(r"\s+", " ", regex=True)
+    d = d[d["cand"].notna() & (d["cand"].str.len() > 0)].copy()
+
+    out = pd.DataFrame(index=pd.Index(sorted(d["cand_key"].dropna().unique()), name="cand_key"))
+
+    # ── interviews: completed, non-Self ────────────────────────────────
+    iv = d[d["support"].isin(INTERVIEW_SUPPORTS) & d["status"].eq("completed") & (~d["is_self"])].copy()
+    iv["bucket"] = iv["round"].map(_round_bucket).astype(str)
+    if iv.empty:
+        bcounts = pd.DataFrame(columns=BUCKETS, dtype=float)
+    else:
+        bcounts = (iv.groupby(["cand_key", "bucket"]).size().unstack(fill_value=0)
+                   .reindex(columns=BUCKETS, fill_value=0))
+    for b in BUCKETS:
+        out[b] = bcounts[b].reindex(out.index).fillna(0).astype(int) if b in bcounts.columns else 0
+    out["Interviews"] = out[BUCKETS].sum(axis=1).astype(int)
+    out["Unique"] = (iv.drop_duplicates(subset=["cand_key", "comp"]).groupby("cand_key").size()
+                     .reindex(out.index).fillna(0).astype(int)) if not iv.empty else 0
+    out["First Interview Date"] = (iv.groupby("cand_key")["date"].min().dt.strftime("%Y-%m-%d")
+                                   .reindex(out.index)) if not iv.empty else pd.NA
+
+    # ── assessments: completed, non-Self, classified from feedback ─────
+    asr = d[d["support"].eq("assessment support") & d["status"].eq("completed") & (~d["is_self"])].copy()
+    asr["category"] = asr["feedback"].map(_classify_feedback)
+    asr = asr[asr["category"] != "Unknown"].dropna(subset=["date"]).copy()
+
+    tgt = d[d["support"].isin(INTERVIEW_SUPPORTS)].dropna(subset=["date"])
+    tgt = tgt[tgt["comp"].astype(str).str.len() > 0]   # training dropped interview targets without a company
+    tgt["cand_raw_key"] = tgt["cand_raw"]   # training: target key = strip+lower of the raw name (not ws-collapsed)
+    tgt_map = tgt.groupby(["cand_raw_key", "comp"])["date"].apply(lambda s: np.sort(s.values)).to_dict()
+
+    def _converted(row) -> int:
+        arr = tgt_map.get((row["cand_key"], row["comp"]))
+        if arr is None:
+            return 0
+        lo = np.datetime64(row["date"])
+        hi = np.datetime64(row["date"] + pd.Timedelta(days=CONV_WINDOW_DAYS))
+        return int(bool(((arr >= lo) & (arr <= hi)).any()))
+
+    if len(asr):
+        asr["converted"] = asr.apply(_converted, axis=1).astype(int)
+    else:
+        asr["converted"] = pd.Series(dtype=int)
+    asr["tech_side"] = asr["category"].isin(["Technical", "Both", "Take Home"]).astype(int)
+
+    tech_as, beh_as = asr[asr["tech_side"] == 1], asr[asr["tech_side"] == 0]
+    out["Tech_Assmt"] = tech_as.groupby("cand_key").size().reindex(out.index).fillna(0).astype(int)
+    out["Tech_conv"] = tech_as.groupby("cand_key")["converted"].sum().reindex(out.index).fillna(0).astype(int)
+    out["Behav_Assmt"] = beh_as.groupby("cand_key").size().reindex(out.index).fillna(0).astype(int)
+    out["Behav_conv"] = beh_as.groupby("cand_key")["converted"].sum().reindex(out.index).fillna(0).astype(int)
+    out["Assessments"] = out["Tech_Assmt"] + out["Behav_Assmt"]
+    out["Converted"] = out["Tech_conv"] + out["Behav_conv"]
+
+    # ── technology (per-candidate mode of tech_canon → ordinal code) ───
+    tech_per_cand = d.groupby("cand_key")["tech"].agg(_mode_label).reindex(out.index)
+    out["Technology"] = tech_per_cand.fillna("Other / Unmapped").astype(str)
+    out["Technology_Code"] = (tech_per_cand.map(lambda x: TECH_CODE.get(str(x).strip(), OTHER_TECH_CODE))
+                              .reindex(out.index).fillna(OTHER_TECH_CODE).astype(int))
+
+    out["Location"] = int(location)
+
+    # ── descriptive columns for the UI ────────────────────────────────
+    out.insert(0, "Candidate", d.groupby("cand_key")["cand"].agg(_mode_label).reindex(out.index))
+    out["Last Activity"] = d.groupby("cand_key")["date"].max().dt.strftime("%Y-%m-%d").reindex(out.index)
+    out["Total Rows"] = d.groupby("cand_key").size().reindex(out.index).fillna(0).astype(int)
+    out["cand_key"] = out.index.astype(str)
+    return out.reset_index(drop=True)
+
+
+def active_candidate_keys(df, window_days: int = 30, anchor=None):
+    """Candidate keys with at least one row in [anchor - window, anchor]."""
+    dates = pd.to_datetime(df["date"], errors="coerce")
+    end = pd.Timestamp(anchor).normalize() if anchor is not None else pd.Timestamp.today().normalize()
+    start = end - pd.Timedelta(days=window_days)
+    mask = (dates >= start) & (dates <= end)
+    fallback = False
+    if not mask.any():
+        latest = dates.max()
+        if pd.isna(latest):
+            return set(), start, end, fallback
+        end = pd.Timestamp(latest).normalize()
+        start = end - pd.Timedelta(days=window_days)
+        mask = (dates >= start) & (dates <= end)
+        fallback = True
+    keys = _cand_key_series(df)[mask].dropna().unique().tolist()
+    return set(keys), start, end, fallback
+
+
+# ── model loading (cached once per Streamlit process) ──────────────────────
+def _load_bundle(path=None):
+    import joblib
+    p = Path(path) if path else MODEL_PATH
+    if not p.exists():
+        raise FileNotFoundError("PO model not found at " + str(p) +
+                                " — commit models/po_model.joblib to the repo.")
+    return joblib.load(p)
+
+
+try:
+    import streamlit as _st
+    load_po_model = _st.cache_resource(show_spinner=False)(_load_bundle)
+except Exception:                                            # pragma: no cover
+    load_po_model = _load_bundle
+
+
+def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, bundle=None):
+    """Score every candidate active in the window → DataFrame + meta dict."""
+    bundle = bundle or load_po_model()
+    keys, start, end, fell_back = active_candidate_keys(df, window_days, anchor)
+    feats = build_candidate_features(df, location=location)
+    feats = feats[feats["cand_key"].isin(keys)].copy()
+
+    cols = ["Candidate", "Technology", "Interviews", "Unique", "1st", "2nd", "3rd", "Screening",
+            "Tech/Coding", "Final", "Tech_Assmt", "Tech_conv", "Behav_Assmt", "Behav_conv",
+            "Assessments", "Converted", "First Interview Date", "Last Activity", "Total Rows"]
+    cols = [c for c in cols if c in feats.columns]
+    feats["PO_Probability"] = np.nan
+    if len(feats):
+        X = feats[bundle["features"]].astype(float)
+        feats["PO_Probability"] = np.round(bundle["model"].predict_proba(X)[:, 1], 4)
+    feats["Segment"] = pd.cut(feats["PO_Probability"], bins=[-0.01, 0.40, 0.60, 1.0],
+                              labels=["Low (<40%)", "Medium (40–60%)", "High (≥60%)"]).astype(str)
+    feats = feats.sort_values("PO_Probability", ascending=False).reset_index(drop=True)
+    meta = {"window_days": window_days, "start": start.strftime("%Y-%m-%d"), "end": end.strftime("%Y-%m-%d"),
+            "fallback": fell_back, "n_candidates": int(len(feats)),
+            "expected_pos": float(feats["PO_Probability"].sum()) if len(feats) else 0.0,
+            "high": int((feats["PO_Probability"] >= 0.60).sum()) if len(feats) else 0,
+            "med": int(((feats["PO_Probability"] >= 0.40) & (feats["PO_Probability"] < 0.60)).sum()) if len(feats) else 0,
+            "low": int((feats["PO_Probability"] < 0.40).sum()) if len(feats) else 0}
+    display = ["Candidate", "Technology", "PO_Probability", "Segment"] + [c for c in cols if c not in ("Candidate", "Technology")]
+    return feats[display].copy(), meta
+
+
+def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: int = 30):
+    """Streamlit UI for the "PO Prediction" tab (Deep-Dive Analytics)."""
+    import plotly.express as px
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    st.subheader("PO Prediction — candidates active in the last 30 days")
+    st.caption("Model: ExtraTreesClassifier (500 trees, depth 6) · 18 features · "
+               "CV ROC-AUC 0.771 · predicts P(candidate receives a PO). "
+               "Features are computed over each candidate's full history; the window only selects *who* is scored.")
+
+    c1, c2, c3 = st.columns([1, 1, 2])
+    with c1:
+        window = st.selectbox("Window (days)", [7, 14, 30, 60, 90], index=[7, 14, 30, 60, 90].index(default_window),
+                              key=key_prefix + "_window")
+    with c2:
+        loc_label = st.selectbox("Location encoding", ["UK (0)", "US (1)"], index=0, key=key_prefix + "_loc")
+    location = 0 if loc_label.startswith("UK") else 1
+
+    try:
+        bundle = load_po_model()
+    except Exception as exc:                                     # noqa: BLE001
+        st.error("PO model could not be loaded: " + type(exc).__name__ + ": " + str(exc)[:300])
+        return
+
+    scored, meta = score_candidates(all_case_df, window_days=window, location=location, bundle=bundle)
+    if meta["fallback"]:
+        st.info("No rows in the last " + str(window) + " days — anchored the window to the latest data date ("
+                + meta["end"] + ").")
+    st.caption("Window: **" + meta["start"] + " → " + meta["end"] + "** · candidates with ≥1 row in the window: **"
+               + str(meta["n_candidates"]) + "**")
+    if scored.empty:
+        st.info("No candidates had activity in this window.")
+        return
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Candidates scored", meta["n_candidates"])
+    k2.metric("Expected POs (Σ probability)", f"{meta['expected_pos']:.1f}")
+    k3.metric("High confidence (≥60%)", meta["high"])
+    k4.metric("Medium (40–60%)", meta["med"])
+
+    view = scored[["Candidate", "Technology", "PO_Probability", "Segment", "Interviews", "Unique", "Final",
+                   "Assessments", "Converted", "Last Activity"]].copy()
+    st.dataframe(
+        view, use_container_width=True, hide_index=True,
+        column_config={"PO_Probability": st.column_config.ProgressColumn(
+            "PO Probability", min_value=0.0, max_value=1.0, format="%.3f")})
+    st.download_button("Download predictions (CSV)", scored.to_csv(index=False).encode("utf-8"),
+                       file_name="po_predictions_" + meta["end"] + ".csv", mime="text/csv",
+                       key=key_prefix + "_dl")
+
+    t1, t2, t3, t4 = st.tabs(["Distribution", "By technology", "Model drivers", "Profile"])
+    with t1:
+        fig = px.histogram(scored, x="PO_Probability", nbins=20, color="Segment",
+                           color_discrete_map={"High (≥60%)": "#2ecc71", "Medium (40–60%)": "#f39c12",
+                                               "Low (<40%)": "#e74c3c"},
+                           title="Distribution of predicted PO probability")
+        fig.add_vline(x=0.6, line_dash="dash", line_color="#2ecc71")
+        fig.add_vline(x=0.4, line_dash="dash", line_color="#f39c12")
+        fig.update_layout(bargap=0.05, height=380, margin=dict(t=50, b=20, l=10, r=10))
+        st.plotly_chart(fig, use_container_width=True)
+        top = scored.head(15).sort_values("PO_Probability")
+        fig2 = go.Figure(go.Bar(y=top["Candidate"], x=top["PO_Probability"], orientation="h",
+                               marker_color="#2ecc71", text=top["PO_Probability"].map(lambda v: f"{v:.0%}"),
+                               textposition="outside"))
+        fig2.update_layout(title="Top 15 candidates by PO probability", height=420,
+                          margin=dict(t=50, b=20, l=10, r=30), xaxis_range=[0, 1])
+        st.plotly_chart(fig2, use_container_width=True)
+    with t2:
+        by_tech = (scored.groupby("Technology").agg(Candidates=("Candidate", "size"),
+                                                     Avg_Probability=("PO_Probability", "mean"),
+                                                     Expected_POs=("PO_Probability", "sum"))
+                   .reset_index().sort_values("Avg_Probability", ascending=False))
+        by_tech["Avg_Probability"] = by_tech["Avg_Probability"].round(3)
+        fig = px.bar(by_tech, x="Avg_Probability", y="Technology", orientation="h", color="Avg_Probability",
+                     color_continuous_scale="Teal", hover_data=["Candidates", "Expected_POs"])
+        fig.update_layout(title="Average predicted PO probability by technology", height=420,
+                          yaxis_title="", margin=dict(t=50, b=20, l=10, r=20))
+        st.plotly_chart(fig, use_container_width=True)
+        st.dataframe(by_tech, use_container_width=True, hide_index=True)
+    with t3:
+        imp = pd.DataFrame({"Feature": list(bundle["features"]), "Importance": bundle["model"].feature_importances_})
+        imp["Label"] = imp["Feature"].map(FEATURE_LABELS).fillna(imp["Feature"])
+        imp = imp.sort_values("Importance", ascending=False)
+        fig = px.bar(imp, x="Importance", y="Label", orientation="h", title="What drives the PO probability")
+        fig.update_layout(height=480, yaxis_title="", margin=dict(t=50, b=20, l=10, r=20))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Impurity-based importance from the deployed model. Discrimination: CV ROC-AUC 0.771 ± 0.029 "
+                   "(repeated 5-fold). Probabilities are for ranking; treat a point value as ±0.1.")
+    with t4:
+        profile = (scored.assign(Group=np.where(scored["PO_Probability"] >= 0.6, "High (≥60%)", "Rest"))
+                   .groupby("Group")[["Interviews", "Unique", "Final", "Assessments", "Converted"]].mean().round(2))
+        st.dataframe(profile.reset_index(), use_container_width=True, hide_index=True)
+        st.caption("Average feature values for the high-probability group vs the rest of the window.")

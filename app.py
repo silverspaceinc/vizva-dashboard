@@ -8828,7 +8828,7 @@ def render_start_time_center(all_interview_support_df):
 
 def main():
     vz_nav_css()
-    st.markdown("## 🚀 BUILD v28.8 — SENTIMENT FIX, START TIME + OOS SECTIONS (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
+    st.markdown("## 🚀 BUILD v28.9 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
     auto = st.sidebar.checkbox(
         "Auto-refresh every 2 min", value=False,
         help="Off by default: each refresh re-runs the whole script. Data is already "
@@ -10464,6 +10464,9 @@ def main():
         if selected_support == "Interview Support" and "out_of_shift" in support_df.columns:
             tab_names.append("Out of Shift")
 
+        # PO Prediction — appended last so it sits after Conversion Analytics
+        tab_names.append("PO Prediction")
+
         _sel = lazy_tab_selector(tab_names, key="deepdive_section", label="Section")
 
         if _sel == tab_names[0]:
@@ -10766,6 +10769,14 @@ def main():
                 else:
                     st.info("No assessment data available for conversion analysis.")
 
+        # ── PO PREDICTION ─────────────────────────────────────────
+        if _sel == "PO Prediction":
+            try:
+                from po_prediction import render_po_prediction
+                render_po_prediction(all_case_df, key_prefix="po")
+            except Exception as exc:                     # noqa: BLE001 - tab must never break the page
+                st.error("PO Prediction tab failed: " + type(exc).__name__ + ": " + str(exc)[:300])
+
         # ── BREAKDOWN: candidate / expert / company / technology ──
         if _sel == "Breakdown":
             st.subheader("Breakdown — Candidate / Expert / Company / Technology")
@@ -10790,7 +10801,7 @@ def main():
             render_final_round_outlook(support_df, all_case_df)
 
     st.sidebar.markdown("---")
-    st.sidebar.caption("Vizva Dashboard v28.8 — SCHEDULE VIEW MOVED TO SCHEDULER APP | API-powered | Active Experts Only | Start Time Analytics | Clash Detection | Blockage | OOS Detection | Intelligent Clash Resolution | Name toggle | Tech monthly | Final Round Outlook | Candidate Brief | Standing | Conversion rules | Candidate 360 | Overview | Assessment types")
+    st.sidebar.caption("Vizva Dashboard v28.8 — SCHEDULE VIEW MOVED TO SCHEDULER APP | API-powered | Active Experts Only | Start Time Analytics | Clash Detection | Blockage | OOS Detection | Intelligent Clash Resolution | Name toggle | Tech monthly | Final Round Outlook | Candidate Brief | Standing | Conversion rules | Candidate 360 | Overview | Assessment types | PO Prediction")
 
 
 # ═══════════════════════════════════════════════════════════════════
