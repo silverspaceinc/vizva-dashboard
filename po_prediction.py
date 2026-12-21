@@ -9,6 +9,8 @@ Scope : UK only — Location is fixed at 0 (the model was trained on UK + US row
         but this deployment scores the UK dataset; there is no region selector).
         Candidates = those with at least one row in the last N days (default 30);
         features are computed over their FULL history in the dataset.
+        Already-converted candidates (PO on record, bundle["converted_names"]) are excluded;
+        rows that were in training are scored with their out-of-fold probability (bundle["oof_prob"]).
 
 Feature rules are identical to the offline training pipeline (ml/build_features.py):
   * interview rows  = support_name in {Interview Support, Mock Interview}
@@ -268,10 +270,16 @@ except Exception:                                            # pragma: no cover
     load_po_model = _load_bundle
 
 
-def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, bundle=None):
+def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, bundle=None,
+                     include_converted: bool = False):
     """Score every candidate active in the window → DataFrame + meta dict.
 
-    location is fixed at 0 (UK) for this deployment; the API is left open for reuse.
+    location is fixed at 0 (UK). Two safeguards against leakage:
+      * already-converted candidates (PO on record) are EXCLUDED from the list
+        unless include_converted=True — "will they get a PO" is moot for them;
+      * candidates that were rows of the training table are scored with their
+        OUT-OF-FOLD probability (bundle["oof_prob"]) instead of the in-sample one,
+        because the shipped model was refit on all 1,301 training rows.
     """
     bundle = bundle or load_po_model()
     keys, start, end, fell_back = active_candidate_keys(df, window_days, anchor)
@@ -283,19 +291,36 @@ def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, 
             "Assessments", "Converted", "First Interview Date", "Last Activity", "Total Rows"]
     cols = [c for c in cols if c in feats.columns]
     feats["PO_Probability"] = np.nan
+    feats["Score_Source"] = ""
     if len(feats):
         X = feats[bundle["features"]].astype(float)
-        feats["PO_Probability"] = np.round(bundle["model"].predict_proba(X)[:, 1], 4)
+        insample = bundle["model"].predict_proba(X)[:, 1]
+        oof_map = bundle.get("oof_prob", {}) or {}
+        oof_vals = feats["cand_key"].map(oof_map)
+        feats["PO_Probability"] = np.where(oof_vals.notna(), oof_vals.astype(float), insample)
+        feats["PO_Probability"] = np.round(feats["PO_Probability"], 4)
+        feats["Score_Source"] = np.where(oof_vals.notna(), "OOF (in training)", "model (new candidate)")
+
+    # ── already-converted exclusion ─────────────────────────────────────
+    conv_names = set(bundle.get("converted_names", []) or [])
+    feats["Already_Converted"] = feats["cand_key"].isin(conv_names).astype(int)
+    n_conv = int(feats["Already_Converted"].sum())
+    if not include_converted:
+        feats = feats[feats["Already_Converted"] == 0].copy()
+
     feats["Segment"] = pd.cut(feats["PO_Probability"], bins=[-0.01, 0.40, 0.60, 1.0],
                               labels=["Low (<40%)", "Medium (40–60%)", "High (≥60%)"]).astype(str)
     feats = feats.sort_values("PO_Probability", ascending=False).reset_index(drop=True)
     meta = {"window_days": window_days, "start": start.strftime("%Y-%m-%d"), "end": end.strftime("%Y-%m-%d"),
             "fallback": fell_back, "n_candidates": int(len(feats)),
+            "excluded_already_converted": 0 if include_converted else n_conv,
+            "n_window_all": int(len(feats) + (0 if include_converted else n_conv)),
             "expected_pos": float(feats["PO_Probability"].sum()) if len(feats) else 0.0,
             "high": int((feats["PO_Probability"] >= 0.60).sum()) if len(feats) else 0,
             "med": int(((feats["PO_Probability"] >= 0.40) & (feats["PO_Probability"] < 0.60)).sum()) if len(feats) else 0,
             "low": int((feats["PO_Probability"] < 0.40).sum()) if len(feats) else 0}
-    display = ["Candidate", "Technology", "PO_Probability", "Segment"] + [c for c in cols if c not in ("Candidate", "Technology")]
+    display = ["Candidate", "Technology", "PO_Probability", "Segment", "Score_Source", "Already_Converted"] + \
+              [c for c in cols if c not in ("Candidate", "Technology")]
     return feats[display].copy(), meta
 
 
@@ -310,10 +335,15 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
                "CV ROC-AUC 0.771 · predicts P(candidate receives a PO). "
                "Features are computed over each candidate's full history; the window only selects *who* is scored.")
 
-    c1, c2 = st.columns([1, 3])
+    c1, c2 = st.columns([1, 2])
     with c1:
         window = st.selectbox("Window (days)", [7, 14, 30, 60, 90], index=[7, 14, 30, 60, 90].index(default_window),
                               key=key_prefix + "_window")
+    with c2:
+        show_conv = st.checkbox("Include candidates who already have a PO", value=False,
+                                key=key_prefix + "_show_conv",
+                                help="Off by default: a candidate with a PO on record has already converted, "
+                                     "so scoring them as a prospect is meaningless (and the model saw their label).")
     # Location is fixed: this deployment is UK-only (Location = 0 in the model).
     location = 0
 
@@ -323,12 +353,16 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
         st.error("PO model could not be loaded: " + type(exc).__name__ + ": " + str(exc)[:300])
         return
 
-    scored, meta = score_candidates(all_case_df, window_days=window, location=location, bundle=bundle)
+    scored, meta = score_candidates(all_case_df, window_days=window, location=location, bundle=bundle,
+                                    include_converted=show_conv)
     if meta["fallback"]:
         st.info("No rows in the last " + str(window) + " days — anchored the window to the latest data date ("
                 + meta["end"] + ").")
-    st.caption("Window: **" + meta["start"] + " → " + meta["end"] + "** · candidates with ≥1 row in the window: **"
-               + str(meta["n_candidates"]) + "**")
+    _conv_note = (" · already-converted excluded: **" + str(meta.get("excluded_already_converted", 0)) + "**"
+                  if not show_conv else " · already-converted included (shown with flag)")
+    st.caption("Window: **" + meta["start"] + " → " + meta["end"] + "** · candidates scored: **"
+               + str(meta["n_candidates"]) + "**" + _conv_note
+               + " · rows that were in training use their **out-of-fold** probability (marked *OOF*).")
     if scored.empty:
         st.info("No candidates had activity in this window.")
         return
@@ -339,8 +373,11 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
     k3.metric("High confidence (≥60%)", meta["high"])
     k4.metric("Medium (40–60%)", meta["med"])
 
-    view = scored[["Candidate", "Technology", "PO_Probability", "Segment", "Interviews", "Unique", "Final",
-                   "Assessments", "Converted", "Last Activity"]].copy()
+    _vcols = ["Candidate", "Technology", "PO_Probability", "Segment", "Score_Source", "Interviews", "Unique",
+              "Final", "Assessments", "Converted", "Last Activity"]
+    if show_conv and "Already_Converted" in scored.columns:
+        _vcols.insert(5, "Already_Converted")
+    view = scored[_vcols].copy()
     st.dataframe(
         view, use_container_width=True, hide_index=True,
         column_config={"PO_Probability": st.column_config.ProgressColumn(
