@@ -8828,7 +8828,7 @@ def render_start_time_center(all_interview_support_df):
 
 def main():
     vz_nav_css()
-    st.markdown("## 🚀 BUILD v28.9 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
+    st.markdown("## 🚀 BUILD v28.10 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (UK only) (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
     auto = st.sidebar.checkbox(
         "Auto-refresh every 2 min", value=False,
         help="Off by default: each refresh re-runs the whole script. Data is already "
