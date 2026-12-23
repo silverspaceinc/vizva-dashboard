@@ -19,6 +19,8 @@ import difflib
 import os
 import json
 import string
+import hmac
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import matplotlib.pyplot as plt
 from wordcloud import WordCloud
 import nltk
@@ -64,7 +66,9 @@ CLR = {"completed": "#2ecc71", "rescheduled": "#f39c12",
 
 SUPPORT_TYPES = ["Interview Support", "Assessment Support", "Mock Interview", "Resume Understanding"]
 
-CACHE_TTL = 600  # seconds — documented refresh window; used by every cached call
+CACHE_TTL = 1800  # seconds — documented refresh window; used by every cached call
+API_PAGE_LIMIT = 500       # rows per /api/app-case page
+API_PAGE_WORKERS = 4       # pages fetched concurrently
 
 ILLEGAL_CHARACTERS_RE = re.compile(r'[\000-\010]|[\013-\014]|[\016-\037]')
 
@@ -3441,25 +3445,36 @@ def _api_get(url, headers, params, attempts=API_ATTEMPTS):
                         type(last_exc).__name__ + ": " + str(last_exc)[:200])
 
 
+def _fetch_appcase_page(offset, limit, headers):
+    """One page of /api/app-case -> list of records. Raises VizvaAPIError."""
+    response = _api_get(BASE_URL + "/api/app-case", headers, {"limit": limit, "offset": offset})
+    return response.json()["data"]
+
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Fetching data from the API...")
 def fetch_all_data():
-    """Page through /api/app-case.
+    """Page through /api/app-case, API_PAGE_WORKERS pages at a time.
 
-    Returns a DataFrame. If a later page fails after retries, the records
+    Pages are requested concurrently and appended in offset order; the first
+    short/empty page ends the walk. If a page fails after retries the records
     already fetched are returned with ``df.attrs['api_warning']`` set, so a
     transient outage degrades to partial data instead of a blank screen.
     """
     headers = {"x-api-key": API_KEY}
     all_records = []
-    offset = 0
-    limit = 500
+    limit = API_PAGE_LIMIT
+    workers = max(1, int(API_PAGE_WORKERS))
     warning = None
+    offset = 0
 
     while True:
+        offsets = [offset + i * limit for i in range(workers)]
+        results = {}
         try:
-            response = _api_get(BASE_URL + "/api/app-case", headers,
-                                {"limit": limit, "offset": offset})
-            batch = response.json()["data"]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(_fetch_appcase_page, o, limit, headers): o for o in offsets}
+                for fut in as_completed(futs):
+                    results[futs[fut]] = fut.result()
         except VizvaAPIError as e:
             if all_records:
                 warning = ("Only " + str(len(all_records)) + " of the expected rows "
@@ -3473,12 +3488,19 @@ def fetch_all_data():
                 break
             raise VizvaAPIError("Unexpected API payload: " + str(e)[:150]) from e
 
-        if not batch:
+        stopped = False
+        for o in offsets:
+            batch = results.get(o) or []
+            if not batch:
+                stopped = True
+                break
+            all_records.extend(batch)
+            if len(batch) < limit:
+                stopped = True
+                break
+        if stopped:
             break
-        all_records.extend(batch)
-        if len(batch) < limit:
-            break
-        offset += limit
+        offset += limit * workers
 
     df = pd.DataFrame(all_records)
     if warning:
@@ -8897,7 +8919,7 @@ def main():
         count = len(get_by_support(active_expert_df, stype))
         st.sidebar.metric(stype, count)
     st.sidebar.caption("Only active experts shown")
-    st.sidebar.caption("Data refreshes every 10 minutes")
+    st.sidebar.caption("Data refreshes every " + str(max(1, CACHE_TTL // 60)) + " minutes")
 
     if st.sidebar.button("Refresh Now"):
         st.cache_data.clear()
@@ -10812,26 +10834,41 @@ def main():
 _SESSION_TIMEOUT = 8 * 3600
 
 
+def _norm_user(s):
+    """Usernames are compared case-insensitively and without surrounding whitespace."""
+    return ("" if s is None else str(s)).strip().casefold()
+
+
 def login():
     st.title("Vizva Secure Login")
-    username = st.text_input("Username")
-    password = st.text_input("Password", type="password")
+    with st.form("vizva_login_form", clear_on_submit=False):
+        username = st.text_input("Username", key="login_user")
+        password = st.text_input("Password", type="password", key="login_pass")
+        submitted = st.form_submit_button("Login", type="primary")
 
-    if st.button("Login"):
-        try:
-            valid_user = st.secrets["VIZVA_USERNAME"]
-            valid_pass = st.secrets["VIZVA_PASSWORD"]
-        except KeyError:
-            st.error("Login secrets (VIZVA_USERNAME / VIZVA_PASSWORD) not configured. "
-                     "Please add them to your Streamlit secrets.")
-            return
+    if not submitted:
+        return
 
-        if username.strip() == valid_user.strip() and password == valid_pass:
-            st.session_state["authenticated"] = True
-            st.session_state["last_activity"] = datetime.now()
-            st.rerun()
-        else:
-            st.error("Invalid credentials")
+    try:
+        valid_user = str(st.secrets["VIZVA_USERNAME"]).strip()
+        valid_pass = str(st.secrets["VIZVA_PASSWORD"]).strip()
+    except KeyError:
+        st.error("Login secrets (VIZVA_USERNAME / VIZVA_PASSWORD) not configured. "
+                 "Please add them to your Streamlit secrets.")
+        return
+
+    user_ok = _norm_user(username) == _norm_user(valid_user)
+    pass_ok = hmac.compare_digest(str(password).strip(), valid_pass)
+
+    if user_ok and pass_ok:
+        st.session_state["authenticated"] = True
+        st.session_state["last_activity"] = datetime.now()
+        st.rerun()
+    else:
+        st.error("Invalid credentials")
+        if user_ok:
+            st.caption("Username matched but the password did not - check for a trailing space or "
+                       "an auto-capitalised first letter (both are trimmed/case-folded now).")
 
 
 def _check_session():
