@@ -1,0 +1,24 @@
+name: app-case snapshot
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # every 5 minutes; GitHub may delay scheduled runs
+  workflow_dispatch:
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet pandas requests pyarrow
+      - name: Build snapshot
+        env:
+          API_KEY: ${{ secrets.VIZVA_API_KEY }}
+          BASE_URL: ${{ secrets.VIZVA_BASE_URL }}
+          UPLOAD_URL: ${{ secrets.SNAPSHOT_UPLOAD_URL }}
+          UPLOAD_TOKEN: ${{ secrets.SNAPSHOT_UPLOAD_TOKEN }}
+        run: python snapshot_build.py

@@ -20,6 +20,7 @@ import os
 import json
 import string
 import hmac
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import matplotlib.pyplot as plt
 from wordcloud import WordCloud
@@ -57,6 +58,14 @@ st.set_page_config(page_title="Vizva Interview Dashboard [v28.8]", page_icon="ch
 
 API_KEY = st.secrets["API_KEY"]
 BASE_URL = st.secrets["BASE_URL"]
+
+# Optional: URL of a pre-built snapshot (parquet / csv.gz) produced by snapshot_build.py.
+# When set, the dashboard reads this file instead of paging /api/app-case on every cold start.
+SNAPSHOT_URL = ""
+try:
+    SNAPSHOT_URL = str(st.secrets["SNAPSHOT_URL"]).strip()
+except Exception:
+    pass
 
 TASK_ORDER = ["completed", "rescheduled", "cancelled", "pending"]
 TASK_LABEL = {"completed": "Completed", "rescheduled": "Rescheduled",
@@ -493,23 +502,71 @@ def _get_vader():
 
 
 _SENT_MEMO = {}
+_SENT_MEMO_DIRTY = False
+_SENT_MEMO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "sentiment_memo.json")
+
+
+def _sent_key(text):
+    """Stable short key for a feedback string (hash, so the memo file stays small)."""
+    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _load_sent_memo():
+    """Warm the VADER memo from data/sentiment_memo.json (hash -> score).
+
+    The file is committed to the repo, so a cold container (sleep, reboot,
+    redeploy, cache expiry) does not re-score feedback it has already seen.
+    A missing or corrupt file is ignored.
+    """
+    try:
+        with open(_SENT_MEMO_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                try:
+                    _SENT_MEMO[k] = float(v)
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+
+
+def _save_sent_memo():
+    """Best-effort write-back of newly scored texts."""
+    global _SENT_MEMO_DIRTY
+    if not _SENT_MEMO_DIRTY:
+        return
+    try:
+        os.makedirs(os.path.dirname(_SENT_MEMO_FILE), exist_ok=True)
+        with open(_SENT_MEMO_FILE, "w", encoding="utf-8") as fh:
+            json.dump(_SENT_MEMO, fh, separators=(",", ":"))
+        _SENT_MEMO_DIRTY = False
+    except Exception:
+        pass
+
+
+_load_sent_memo()
 
 
 def compute_sentiment_score(text):
     """VADER sentiment on -100..+100, memoised per distinct string.
 
-    Feedback text repeats heavily across rows (operational notes, standard
-    phrasings), so the memo turns ~2,200 VADER calls into a few hundred.
+    The memo is keyed by a hash of the text and is backed by
+    data/sentiment_memo.json, so a cold start does not re-score feedback that
+    was already scored before (VADER on ~3,000 texts is ~12 s).
     """
+    global _SENT_MEMO_DIRTY
     if not isinstance(text, str) or not text.strip():
         return None
-    cached = _SENT_MEMO.get(text)
+    key = _sent_key(text)
+    cached = _SENT_MEMO.get(key)
     if cached is not None:
         return cached
     sia = _get_vader()
     val = round(sia.polarity_scores(text)["compound"] * 100, 1)
-    if len(_SENT_MEMO) < 20000:
-        _SENT_MEMO[text] = val
+    if len(_SENT_MEMO) < 60000:
+        _SENT_MEMO[key] = val
+        _SENT_MEMO_DIRTY = True
     return val
 
 
@@ -531,6 +588,9 @@ def add_sentiment_column(df, feedback_col="feedback"):
         df["sentiment_score"] = None
         df["sentiment_label"] = None
         return df, None
+
+    if "sentiment_score" in df.columns and df["sentiment_score"].notna().any():
+        return df, found_col
 
     # Default all rows to None
     df["sentiment_score"] = None
@@ -3449,6 +3509,29 @@ def _fetch_appcase_page(offset, limit, headers):
     """One page of /api/app-case -> list of records. Raises VizvaAPIError."""
     response = _api_get(BASE_URL + "/api/app-case", headers, {"limit": limit, "offset": offset})
     return response.json()["data"]
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Loading snapshot...")
+def fetch_snapshot_data():
+    """Read the pre-built app-case snapshot when SNAPSHOT_URL is configured.
+
+    Returns an empty DataFrame on any problem so the caller falls back to the
+    live API (see fetch_all_data).
+    """
+    if not SNAPSHOT_URL:
+        return pd.DataFrame()
+    try:
+        resp = requests.get(SNAPSHOT_URL, timeout=(10, 90))
+        resp.raise_for_status()
+        buf = io.BytesIO(resp.content)
+        path = SNAPSHOT_URL.lower().split("?")[0]
+        if path.endswith(".csv.gz"):
+            return pd.read_csv(buf, compression="gzip")
+        if path.endswith(".csv"):
+            return pd.read_csv(buf)
+        return pd.read_parquet(buf)
+    except Exception:
+        return pd.DataFrame()
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Fetching data from the API...")
@@ -6830,7 +6913,9 @@ def load_data_pipeline(pipeline_version=DATA_PIPELINE_VERSION):
     Network failure is caught by the caller (main) so the UI can show a
     retry card rather than a traceback.
     """
-    raw = fetch_all_data()
+    raw = fetch_snapshot_data()
+    if raw is None or raw.empty:
+        raw = fetch_all_data()
     if raw is None or raw.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), None
     raw = normalize(raw)
@@ -6857,6 +6942,7 @@ def load_data_pipeline(pipeline_version=DATA_PIPELINE_VERSION):
     if "start_time" in all_interview_support_df.columns:
         all_interview_support_df = add_start_time_columns(all_interview_support_df)
     active_expert_df, fb_col = add_sentiment_column(active_expert_df)
+    _save_sent_memo()
     return all_case_df, active_expert_df, all_interview_support_df, fb_col
 
 
