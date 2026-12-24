@@ -3618,10 +3618,19 @@ def normalize(df):
 
 
 def filter_current_year(df):
+    """Current-year rows PLUS scheduled rows in the next 60 days.
+
+    A pending interview booked for early January (e.g. 13 Jan 2027) is a real
+    assessment -> interview conversion event; dropping it because its calendar
+    year is the next one made completed December assessments look unconverted.
+    """
     if "date" not in df.columns:
         return df
-    current_year = datetime.now().year
-    return df[df["date"].dt.year == current_year].copy()
+    now = pd.Timestamp(datetime.now())
+    current_year = now.year
+    keep = (df["date"].dt.year == current_year) | \
+           ((df["date"] > now) & (df["date"] <= now + pd.Timedelta(days=60)))
+    return df[keep].copy()
 
 
 def filter_active_experts(df):
@@ -8936,7 +8945,7 @@ def render_start_time_center(all_interview_support_df):
 
 def main():
     vz_nav_css()
-    st.markdown("## 🚀 BUILD v28.10 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (UK only) (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
+    st.markdown("## 🚀 BUILD v28.11 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (UK only) + MODEL ACCURACY (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
     auto = st.sidebar.checkbox(
         "Auto-refresh every 2 min", value=False,
         help="Off by default: each refresh re-runs the whole script. Data is already "
