@@ -3618,18 +3618,19 @@ def normalize(df):
 
 
 def filter_current_year(df):
-    """Current-year rows PLUS scheduled rows in the next 60 days.
+    """Rolling window instead of a calendar-year rule.
 
-    A pending interview booked for early January (e.g. 13 Jan 2027) is a real
-    assessment -> interview conversion event; dropping it because its calendar
-    year is the next one made completed December assessments look unconverted.
+    Keeps every row dated within [today - 365 days, today + 45 days].
+    No comparison with the calendar year anywhere, so an assessment completed on
+    22-Dec-2026 still converts through a pending interview booked for
+    13-Jan-2027: the 45-day conversion window is what decides, nothing else.
     """
     if "date" not in df.columns:
         return df
-    now = pd.Timestamp(datetime.now())
-    current_year = now.year
-    keep = (df["date"].dt.year == current_year) | \
-           ((df["date"] > now) & (df["date"] <= now + pd.Timedelta(days=60)))
+    now = pd.Timestamp(datetime.now()).normalize()
+    lo = now - pd.Timedelta(days=365)
+    hi = now + pd.Timedelta(days=45)
+    keep = (df["date"] >= lo) & (df["date"] <= hi)
     return df[keep].copy()
 
 
@@ -8945,7 +8946,7 @@ def render_start_time_center(all_interview_support_df):
 
 def main():
     vz_nav_css()
-    st.markdown("## 🚀 BUILD v28.11 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (UK only) + MODEL ACCURACY (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
+    st.markdown("## 🚀 BUILD v28.12 — SENTIMENT FIX, START TIME + OOS SECTIONS + PO PREDICTION (UK only) + MODEL ACCURACY + ROLLING 45-DAY CONVERSION WINDOW (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
     auto = st.sidebar.checkbox(
         "Auto-refresh every 2 min", value=False,
         help="Off by default: each refresh re-runs the whole script. Data is already "
@@ -10074,6 +10075,21 @@ def main():
                 sel_conv_month = st.selectbox("Select Month", conv_months, index=default_conv_idx,
                                               key="conv_month")
                 conv_month_data = conv_df[conv_df["assessment_month"] == sel_conv_month]
+
+                # ── why not converted (visible diagnostics) ──────────
+                if "unmatched_reason" in conv_month_data.columns and len(conv_month_data):
+                    with st.expander("Why some assessments show as NOT converted ("
+                                     + str(int((conv_month_data["converted"] == 0).sum()))
+                                     + " of " + str(len(conv_month_data)) + ")", expanded=False):
+                        _rs = (conv_month_data[conv_month_data["converted"] == 0]
+                               ["unmatched_reason"].fillna("unknown").value_counts()
+                               .reset_index())
+                        _rs.columns = ["Reason", "Assessments"]
+                        st.dataframe(_rs, use_container_width=True, hide_index=True)
+                        st.caption("Interview side counts ANY task status (completed, pending, "
+                                   "cancelled, rescheduled, blank). 'no interview for this candidate' "
+                                   "means no interview row exists for the candidate inside the load window "
+                                   "[today - 365 days, today + 45 days].")
 
                 if conv_month_data.empty:
                     st.info("No assessments in " + sel_conv_month)
