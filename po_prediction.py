@@ -505,6 +505,16 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
     k3.metric("High confidence (≥60%)", meta["high"])
     k4.metric("Medium (40–60%)", meta["med"])
 
+    _mt = bundle.get("metrics", {}) or {}
+    if _mt:
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Model ROC-AUC (5-fold CV)", f"{_mt['oof_auc']:.3f}")
+        a2.metric("Accuracy @ 0.50", f"{_mt['oof_acc'] * 100:.1f}%",
+                  help="Out-of-fold accuracy on the 1,301 training candidates; predicting 'no PO' for everyone scores "
+                       + f"{_mt['majority_acc'] * 100:.1f}%.")
+        a3.metric("Precision @ 0.50", f"{_mt['oof_precision'] * 100:.0f}%")
+        a4.metric("Recall @ 0.50", f"{_mt['oof_recall'] * 100:.0f}%")
+
     _vcols = ["Candidate", "Technology", "PO_Probability", "Segment", "Score_Source", "Interviews", "Unique",
               "Final", "Assessments", "Converted", "Last Activity"]
     if show_conv and "Already_Converted" in scored.columns:
@@ -518,7 +528,7 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
                        file_name="po_predictions_" + meta["end"] + ".csv", mime="text/csv",
                        key=key_prefix + "_dl")
 
-    t1, t2, t3, t4 = st.tabs(["Distribution", "By technology", "Model drivers", "Profile"])
+    t1, t2, t3, t4, t5 = st.tabs(["Distribution", "By technology", "Model drivers", "Profile", "Model accuracy"])
     with t1:
         fig = px.histogram(scored, x="PO_Probability", nbins=20, color="Segment",
                            color_discrete_map={"High (≥60%)": "#2ecc71", "Medium (40–60%)": "#f39c12",
@@ -561,3 +571,50 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
                    .groupby("Group")[["Interviews", "Unique", "Final", "Assessments", "Converted"]].mean().round(2))
         st.dataframe(profile.reset_index(), use_container_width=True, hide_index=True)
         st.caption("Average feature values for the high-probability group vs the rest of the window.")
+    with t5:
+        st.markdown("### Model accuracy — how well does the PO model predict?")
+        st.caption("Measured **out-of-fold** on the 1,301 training candidates (5-fold cross-validation: every candidate "
+                   "is scored by a model that never saw them). The in-sample figure (0.849 AUC) is memorisation and "
+                   "is deliberately not shown.")
+        ymap = bundle.get("training_y", {}) or {}
+        pmap = bundle.get("oof_prob", {}) or {}
+        _ev = pd.DataFrame({"y": pd.Series(ymap), "p": pd.Series(pmap)}).dropna()
+        if _mt and len(_ev):
+            _ev["y"] = _ev["y"].astype(int)
+            _ev["p"] = _ev["p"].astype(float)
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("ROC-AUC (5-fold OOF)", f"{_mt['oof_auc']:.3f}")
+            c2.metric("Accuracy @ 0.50", f"{_mt['oof_acc'] * 100:.1f}%")
+            c3.metric("F1 @ 0.50", f"{_mt['oof_f1']:.3f}")
+            c4.metric("Brier score (lower = better)", f"{_mt['oof_brier']:.3f}")
+            kk = st.columns(4)
+            kk[0].metric("Candidates evaluated", f"{_mt['n']:,}")
+            kk[1].metric("PO conversions (positives)", f"{_mt['positives']:,} ({_mt['base_rate'] * 100:.1f}%)")
+            kk[2].metric("Always-'no PO' baseline accuracy", f"{_mt['majority_acc'] * 100:.1f}%")
+            kk[3].metric("Repeated-CV ROC-AUC", f"{_mt['cv_auc_repeated']:.3f} ± {_mt['cv_auc_repeated_std']:.3f}")
+            st.markdown("**Confusion matrix at the 0.50 threshold (out-of-fold)**")
+            cm = pd.DataFrame([[ _mt["tn"], _mt["fp"]], [ _mt["fn"], _mt["tp"] ]],
+                              index=["Actual: no PO", "Actual: PO"],
+                              columns=["Predicted: no PO", "Predicted: PO"])
+            fig = go.Figure(go.Heatmap(z=cm.values, x=list(cm.columns), y=list(cm.index), text=cm.values,
+                                       texttemplate="%{text}", colorscale="Blues", showscale=False))
+            fig.update_layout(height=300, margin=dict(t=30, b=10, l=10, r=10))
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(cm.reset_index().rename(columns={"index": ""}), use_container_width=True, hide_index=True)
+
+            st.markdown("**Threshold trade-off (out-of-fold)**")
+            _rows = []
+            for thr in [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]:
+                _pd = (_ev["p"] >= thr).astype(int)
+                _tp = int(((_pd == 1) & (_ev["y"] == 1)).sum()); _fp = int(((_pd == 1) & (_ev["y"] == 0)).sum())
+                _fn = int(((_pd == 0) & (_ev["y"] == 1)).sum())
+                _rows.append({"Threshold": thr,
+                              "Accuracy": round(float((_pd == _ev["y"]).mean()), 3),
+                              "Precision": round(_tp / (_tp + _fp), 3) if (_tp + _fp) else 0.0,
+                              "Recall": round(_tp / (_tp + _fn), 3) if (_tp + _fn) else 0.0,
+                              "Flagged share": round(float(_pd.mean()), 3)})
+            st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
+            st.caption("Precision = share of flagged candidates who actually got a PO; Recall = share of real PO "
+                       "conversions that were flagged. Raising the threshold flags fewer people but is more precise.")
+        else:
+            st.info("Accuracy metrics are not stored in this model bundle (rebuild models/po_model.joblib).")
