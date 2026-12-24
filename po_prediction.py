@@ -10,7 +10,8 @@ Scope : UK only — Location is fixed at 0 (the model was trained on UK + US row
         Candidates = those with at least one row in the last N days (default 30);
         features are computed over their FULL history in the dataset.
         Already-converted candidates (PO on record, bundle["converted_names"]) are excluded;
-        rows that were in training are scored with their out-of-fold probability (bundle["oof_prob"]).
+        rows that were in training are scored by the fold model that never saw them (bundle["fold_models"]),
+        on their current features.
 
 Feature rules are identical to the offline training pipeline (ml/build_features.py):
   * interview rows  = support_name in {Interview Support, Mock Interview}
@@ -394,7 +395,7 @@ def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, 
       * already-converted candidates (PO on record) are EXCLUDED from the list
         unless include_converted=True — "will they get a PO" is moot for them;
       * candidates that were rows of the training table are scored with their
-        OUT-OF-FOLD probability (bundle["oof_prob"]) instead of the in-sample one,
+        OUT-OF-FOLD model prediction (bundle["fold_models"] + bundle["fold_of"]) instead of the in-sample one,
         because the shipped model was refit on all 1,301 training rows.
     """
     bundle = bundle or load_po_model()
@@ -410,12 +411,27 @@ def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, 
     feats["Score_Source"] = ""
     if len(feats):
         X = feats[bundle["features"]].astype(float)
-        insample = bundle["model"].predict_proba(X)[:, 1]
-        oof_map = bundle.get("oof_prob", {}) or {}
-        oof_vals = feats["cand_key"].map(oof_map)
-        feats["PO_Probability"] = np.where(oof_vals.notna(), oof_vals.astype(float), insample)
-        feats["PO_Probability"] = np.round(feats["PO_Probability"], 4)
-        feats["Score_Source"] = np.where(oof_vals.notna(), "OOF (in training)", "model (new candidate)")
+        p = bundle["model"].predict_proba(X)[:, 1]
+        src = np.full(len(feats), "model (new candidate)", dtype=object)
+        fold_models = bundle.get("fold_models") or []
+        fold_of = bundle.get("fold_of") or {}
+        if fold_models and fold_of:
+            # A trained candidate is scored by the fold model that never saw them,
+            # on their CURRENT features - so the score still moves with new activity.
+            fold_ids = feats["cand_key"].map(fold_of)
+            for k in sorted({int(v) for v in fold_ids.dropna().unique()}):
+                idx = (fold_ids == k).to_numpy()
+                if idx.any() and k < len(fold_models):
+                    p[idx] = fold_models[k].predict_proba(X[idx])[:, 1]
+                    src[idx] = "OOF model (in training)"
+        else:                                   # old bundles: frozen out-of-fold value
+            oof_map = bundle.get("oof_prob", {}) or {}
+            oof_vals = feats["cand_key"].map(oof_map)
+            m_oof = oof_vals.notna().to_numpy()
+            p[m_oof] = oof_vals[m_oof].astype(float)
+            src[m_oof] = "OOF (in training)"
+        feats["PO_Probability"] = np.round(p, 4)
+        feats["Score_Source"] = src
 
     # ── already-converted exclusion ─────────────────────────────────────
     conv_names = set(bundle.get("converted_names", []) or []) | set(ALREADY_CONVERTED_KEYS)
