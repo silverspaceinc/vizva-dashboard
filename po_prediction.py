@@ -3,7 +3,7 @@
 Used by the "PO Prediction" tab in Deep-Dive Analytics.
 
 Model : ExtraTreesClassifier (500 trees, depth 6) shipped in models/po_model.joblib
-X     : 17 count features + Technology_Code (ordinal) + 4 feedback-sentiment scores
+X     : 17 count features + Technology_Code (ordinal over the 17-bucket taxonomy)
 y     : PO_Converted (1 = candidate received a PO)
 Scope : UK only — Location is fixed at 0 (the model was trained on UK + US rows,
         but this deployment scores the UK dataset; there is no region selector).
@@ -14,20 +14,16 @@ Scope : UK only — Location is fixed at 0 (the model was trained on UK + US row
         on their current features.
 
 Feature rules are identical to the offline training pipeline (ml/build_features.py):
-  * interview rows  = support_name == Interview Support (Mock Interview and every other task type excluded)
+  * interview rows  = support_name in {Interview Support, Mock Interview}
                       AND task_status == completed AND expert != Self
   * assessment rows = support_name == Assessment Support AND completed AND expert != Self
   * assessment type = keyword rules on feedback (Take Home > Technical > Behavioural;
                       Both when both match; Unknown excluded)
   * conversion      = any interview (same candidate + company, ANY status/any expert)
-                      Interview Support only, dated within 0..45 days after the assessment
-  * sentiment       = DistilBERT SST-2 score ((P(positive)-0.5) x 200, -100..+100) over completed,
-                      non-Self feedback rows; mean over all / assessment / interview / Final-round texts
-                      (missing sub-score falls back to Sent_All, then 0 = neutral)
+                      dated within 0..45 days after the assessment
 """
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -49,8 +45,7 @@ OTHER_TECH_CODE = TECH_CODE["Other / Unmapped"]
 
 FEATURES = ["Location", "Interviews", "Unique", "1st", "2nd", "3rd", "4th", "5th", "Screening",
             "Tech/Coding", "Final", "Tech_Assmt", "Tech_conv", "Behav_Assmt", "Behav_conv",
-            "Assessments", "Converted", "Technology_Code",
-            "Sent_All", "Sent_Assmt", "Sent_IV", "Sent_Final"]
+            "Assessments", "Converted", "Technology_Code"]
 
 FEATURE_LABELS = {
     "Final": "Final / on-site rounds", "Interviews": "Completed interviews", "2nd": "2nd rounds",
@@ -59,8 +54,6 @@ FEATURE_LABELS = {
     "Tech_Assmt": "Technical assessments", "Converted": "Assessments converted", "Tech_conv": "Technical conversions",
     "Behav_Assmt": "Behavioural assessments", "Behav_conv": "Behavioural conversions", "Assessments": "Total assessments",
     "Technology_Code": "Technology (ordinal)", "4th": "4th rounds", "5th": "5th rounds",
-    "Sent_All": "Feedback sentiment — all feedback", "Sent_Assmt": "Feedback sentiment — assessments",
-    "Sent_IV": "Feedback sentiment — interviews", "Sent_Final": "Feedback sentiment — final rounds",
 }
 
 BUCKETS = ["1st", "2nd", "3rd", "4th", "5th", "Screening", "Tech/Coding", "Other", "Final"]
@@ -180,7 +173,7 @@ ALREADY_CONVERTED_KEYS = frozenset([
     "vivek kumar dodda", "yash kishor kawade", "yashita vajpayee", "yaswanth dommaraju",
     "yeswanth adduru", "yogeeswara rao battula", "zenith tenali",
 ])
-INTERVIEW_SUPPORTS = {"interview support"}   # strict scope: Mock Interview rows are excluded
+INTERVIEW_SUPPORTS = {"interview support", "mock interview"}
 CONV_WINDOW_DAYS = 45
 
 _TAKE_HOME = ["take-home", "take home", "takehome", "at home assessment", "home assessment"]
@@ -251,52 +244,6 @@ def _cand_key_series(df) -> pd.Series:
             .str.replace(r"\s+", " ", regex=True))
 
 
-# ── feedback sentiment: DistilBERT SST-2 (same definition as ml/build_sentiment_distilbert.py) ──
-# The transformer is NOT loaded in the dashboard: every feedback text of the UK export was scored
-# offline and ships as a hash -> score memo (data/distilbert_memo.json, sha1(text)[:16]).
-# A text that is not in the memo (brand-new feedback) uses the calibrated VADER fallback fitted on
-# 2,823 UK texts (bundle["sentiment_fallback"]): score = intercept + slope * vader_score.
-_SENT_MEMO_FILE = Path(__file__).resolve().parent / "data" / "distilbert_memo.json"
-_SENT_MEMO = None
-_SENT_VADER = None
-_FALLBACK_SLOPE = 0.4612
-_FALLBACK_INTERCEPT = -17.716
-
-
-def _get_sent_memo():
-    """DistilBERT score memo: sha1(text)[:16] -> (P(positive)-0.5)*200 on -100..+100."""
-    global _SENT_MEMO
-    if _SENT_MEMO is None:
-        _SENT_MEMO = {}
-        try:
-            with open(_SENT_MEMO_FILE, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                _SENT_MEMO = {k: float(v) for k, v in data.items()}
-        except Exception:
-            pass
-    return _SENT_MEMO
-
-
-def score_feedback_text(text):
-    """DistilBERT sentiment on -100..+100 (1 decimal); VADER fallback for unseen texts."""
-    global _SENT_VADER
-    if not isinstance(text, str) or not text.strip():
-        return None
-    import hashlib
-    key = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:16]
-    memo = _get_sent_memo()
-    val = memo.get(key)
-    if val is not None:
-        return val
-    if _SENT_VADER is None:
-        from nltk.sentiment.vader import SentimentIntensityAnalyzer
-        _SENT_VADER = SentimentIntensityAnalyzer()
-    val = round(_FALLBACK_INTERCEPT + _FALLBACK_SLOPE * (_SENT_VADER.polarity_scores(text)["compound"] * 100), 1)
-    memo[key] = val
-    return val
-
-
 def build_candidate_features(df, location: int = 0) -> pd.DataFrame:
     """One row per candidate with the model features (+ descriptive columns).
 
@@ -363,7 +310,7 @@ def build_candidate_features(df, location: int = 0) -> pd.DataFrame:
 
     tgt = d[d["support"].isin(INTERVIEW_SUPPORTS)].dropna(subset=["date"])
     tgt = tgt[tgt["comp"].astype(str).str.len() > 0]   # training dropped interview targets without a company
-    tgt["cand_raw_key"] = tgt["cand_key"]   # same collapsed key on both sides (v28.15)
+    tgt["cand_raw_key"] = tgt["cand_raw"]   # training: target key = strip+lower of the raw name (not ws-collapsed)
     tgt_map = tgt.groupby(["cand_raw_key", "comp"])["date"].apply(lambda s: np.sort(s.values)).to_dict()
 
     def _converted(row) -> int:
@@ -387,31 +334,6 @@ def build_candidate_features(df, location: int = 0) -> pd.DataFrame:
     out["Behav_conv"] = beh_as.groupby("cand_key")["converted"].sum().reindex(out.index).fillna(0).astype(int)
     out["Assessments"] = out["Tech_Assmt"] + out["Behav_Assmt"]
     out["Converted"] = out["Tech_conv"] + out["Behav_conv"]
-
-    # ── feedback sentiment: completed, non-Self, scope-only (Assessment + Interview Support) ──
-    _sent = d[d["status"].eq("completed") & (~d["is_self"])
-              & d["support"].isin(INTERVIEW_SUPPORTS | {"assessment support"})].copy()
-    _sent["_fb"] = _sent["feedback"].fillna("").astype(str).str.strip()
-    _blank = _sent["_fb"].str.lower().isin(["", "-", "nan", "none", "null", "na", "n/a", "0"])
-    _sent = _sent[~_blank].copy()
-    if len(_sent):
-        _sent["_s"] = [score_feedback_text(t) for t in _sent["_fb"]]
-        out["Sent_All"] = _sent.groupby("cand_key")["_s"].mean().reindex(out.index)
-        out["Sent_Assmt"] = (_sent[_sent["support"].eq("assessment support")]
-                             .groupby("cand_key")["_s"].mean().reindex(out.index))
-        _isfin = _sent["round"].map(_round_bucket).astype(str).eq("Final")
-        _isiv = _sent["support"].isin(INTERVIEW_SUPPORTS)
-        out["Sent_IV"] = (_sent[_isiv & (~_isfin)]
-                          .groupby("cand_key")["_s"].mean().reindex(out.index))
-        out["Sent_Final"] = (_sent[_isiv & _isfin]
-                             .groupby("cand_key")["_s"].mean().reindex(out.index))
-    else:
-        for _c in ("Sent_All", "Sent_Assmt", "Sent_IV", "Sent_Final"):
-            out[_c] = np.nan
-    for _c in ("Sent_Assmt", "Sent_IV", "Sent_Final"):
-        out[_c] = out[_c].fillna(out["Sent_All"])
-    for _c in ("Sent_All", "Sent_Assmt", "Sent_IV", "Sent_Final"):
-        out[_c] = out[_c].fillna(0.0).round(1)
 
     # ── technology (per-candidate mode of tech_canon → ordinal code) ───
     tech_per_cand = d.groupby("cand_key")["tech"].agg(_mode_label).reindex(out.index)
@@ -540,18 +462,10 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
     import plotly.graph_objects as go
     import streamlit as st
 
-    try:
-        bundle = load_po_model()
-    except Exception as exc:                                     # noqa: BLE001
-        st.error("PO model could not be loaded: " + type(exc).__name__ + ": " + str(exc)[:300])
-        return
-    _mt0 = bundle.get("metrics", {}) or {}
     st.subheader("PO Prediction — candidates active in the last 30 days")
-    st.caption("UK only (Location = 0) · Model: ExtraTreesClassifier (500 trees, depth 6) · "
-               + str(len(bundle.get("features", []))) + " features (17 counts + Technology_Code + 4 DistilBERT "
-               "feedback-sentiment scores) · CV ROC-AUC " + f"{_mt0.get('cv_auc_repeated', float('nan')):.3f}"
-               + " · predicts P(candidate receives a PO). Features are computed over each candidate's full "
-               "history; the window only selects *who* is scored.")
+    st.caption("UK only (Location = 0) · Model: ExtraTreesClassifier (500 trees, depth 6) · 18 features · "
+               "CV ROC-AUC 0.771 · predicts P(candidate receives a PO). "
+               "Features are computed over each candidate's full history; the window only selects *who* is scored.")
 
     c1, c2 = st.columns([1, 2])
     with c1:
@@ -564,6 +478,12 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
                                      "so scoring them as a prospect is meaningless (and the model saw their label).")
     # Location is fixed: this deployment is UK-only (Location = 0 in the model).
     location = 0
+
+    try:
+        bundle = load_po_model()
+    except Exception as exc:                                     # noqa: BLE001
+        st.error("PO model could not be loaded: " + type(exc).__name__ + ": " + str(exc)[:300])
+        return
 
     scored, meta = score_candidates(all_case_df, window_days=window, location=location, bundle=bundle,
                                     include_converted=show_conv)
@@ -596,7 +516,7 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
         a4.metric("Recall @ 0.50", f"{_mt['oof_recall'] * 100:.0f}%")
 
     _vcols = ["Candidate", "Technology", "PO_Probability", "Segment", "Score_Source", "Interviews", "Unique",
-              "Final", "Assessments", "Converted", "Sent_All", "Last Activity"]
+              "Final", "Assessments", "Converted", "Last Activity"]
     if show_conv and "Already_Converted" in scored.columns:
         _vcols.insert(5, "Already_Converted")
     view = scored[_vcols].copy()
@@ -641,42 +561,21 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
         imp = pd.DataFrame({"Feature": list(bundle["features"]), "Importance": bundle["model"].feature_importances_})
         imp["Label"] = imp["Feature"].map(FEATURE_LABELS).fillna(imp["Feature"])
         imp = imp.sort_values("Importance", ascending=False)
-        fig = px.bar(imp, x="Importance", y="Label", orientation="h", title="Impurity-based importance (Gini)")
+        fig = px.bar(imp, x="Importance", y="Label", orientation="h", title="What drives the PO probability")
         fig.update_layout(height=480, yaxis_title="", margin=dict(t=50, b=20, l=10, r=20))
         st.plotly_chart(fig, use_container_width=True)
-        _fi = bundle.get("feature_importance") or {}
-        if _fi:
-            _pf = pd.DataFrame([{"Feature": k, **v} for k, v in _fi.items()])
-            _pf["Label"] = _pf["Feature"].map(FEATURE_LABELS).fillna(_pf["Feature"])
-            _pf = _pf.rename(columns={"Perm_AUC_drop": "AUC drop (permutation)", "Gini": "Gini importance"})
-            _pf = _pf.sort_values("AUC drop (permutation)", ascending=False)
-            st.markdown("**Permutation importance** — drop in holdout ROC-AUC when one feature is shuffled")
-            _figp = px.bar(_pf, x="AUC drop (permutation)", y="Label", orientation="h",
-                           color="AUC drop (permutation)", color_continuous_scale="Teal")
-            _figp.update_layout(height=480, yaxis_title="", margin=dict(t=50, b=20, l=10, r=20))
-            st.plotly_chart(_figp, use_container_width=True)
-            st.dataframe(_pf[["Label", "AUC drop (permutation)", "Gini importance"]].round(4),
-                         use_container_width=True, hide_index=True)
-            st.caption("Permutation = 20% stratified holdout, 20 repeats, scoring ROC-AUC. Gini = impurity "
-                       "importance of the full model. Sentiment = 4 DistilBERT scores: OOF ROC-AUC "
-                       + f"{_mt.get('oof_auc', float('nan')):.3f}" + " with them vs "
-                       + f"{_mt.get('baseline_oof_auc', float('nan')):.3f}" + " without (see table).")
-        st.caption("Discrimination: CV ROC-AUC " + f"{_mt.get('cv_auc_repeated', float('nan')):.3f}" + " ± "
-                   + f"{_mt.get('cv_auc_repeated_std', float('nan')):.3f}" + " (repeated 5-fold). "
-                   "Probabilities are for ranking; treat a point value as ±0.1.")
+        st.caption("Impurity-based importance from the deployed model. Discrimination: CV ROC-AUC 0.771 ± 0.029 "
+                   "(repeated 5-fold). Probabilities are for ranking; treat a point value as ±0.1.")
     with t4:
         profile = (scored.assign(Group=np.where(scored["PO_Probability"] >= 0.6, "High (≥60%)", "Rest"))
-                   .groupby("Group")[["Interviews", "Unique", "Final", "Assessments", "Converted", "Sent_All"]].mean().round(2))
+                   .groupby("Group")[["Interviews", "Unique", "Final", "Assessments", "Converted"]].mean().round(2))
         st.dataframe(profile.reset_index(), use_container_width=True, hide_index=True)
         st.caption("Average feature values for the high-probability group vs the rest of the window.")
     with t5:
         st.markdown("### Model accuracy — how well does the PO model predict?")
-        st.caption("Measured **out-of-fold** on the 1,301 training candidates (5-fold cross-validation: every "
-                   "candidate is scored by a model that never saw them). In-sample figures are memorisation and are "
-                   "deliberately not shown. With the 4 DistilBERT sentiment features OOF ROC-AUC is "
-                   + f"{_mt.get('oof_auc', float('nan')):.3f}" + " vs "
-                   + f"{_mt.get('baseline_oof_auc', float('nan')):.3f}" + " without them (VADER version was "
-                   + f"{_mt.get('vader_oof_auc', float('nan')):.3f}" + ").")
+        st.caption("Measured **out-of-fold** on the 1,301 training candidates (5-fold cross-validation: every candidate "
+                   "is scored by a model that never saw them). The in-sample figure (0.849 AUC) is memorisation and "
+                   "is deliberately not shown.")
         ymap = bundle.get("training_y", {}) or {}
         pmap = bundle.get("oof_prob", {}) or {}
         _ev = pd.DataFrame({"y": pd.Series(ymap), "p": pd.Series(pmap)}).dropna()
