@@ -8946,7 +8946,7 @@ def render_start_time_center(all_interview_support_df):
 
 def main():
     vz_nav_css()
-    st.markdown("## 🚀 BUILD v28.16 — PO TABLE SENTIMENT COLUMN FIX + STRICT SCOPE + DISTILBERT SENTIMENT (22 features) + MODEL ACCURACY + ROLLING 45-DAY CONVERSION WINDOW (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
+    st.markdown("## 🚀 BUILD v28.17 — PO PREDICTION SIMILAR CASES (KNN, PO 1/0 OUTCOMES) + STRICT SCOPE + DISTILBERT SENTIMENT (22 features) + MODEL ACCURACY + ROLLING 45-DAY CONVERSION WINDOW (deploy canary — if you do not see the jump bar under each page title, the app is running an OLD file)")
     auto = st.sidebar.checkbox(
         "Auto-refresh every 2 min", value=False,
         help="Off by default: each refresh re-runs the whole script. Data is already "
