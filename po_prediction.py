@@ -584,7 +584,7 @@ def add_similar_columns(frame, k=5, pool="all", ref=None):
     ref = load_neighbour_pool() if ref is None else ref
     scale = _neighbour_scale(ref)
     out = frame.copy()
-    rates, cases, near = [], [], []
+    rates, cases, near, ponames = [], [], [], []
     for _, r in out.iterrows():
         s = similar_cases(r, k=k, pool=pool, ref=ref, scale=scale)
         n = len(s)
@@ -592,8 +592,12 @@ def add_similar_columns(frame, k=5, pool="all", ref=None):
         rates.append(round(npos / n, 4) if n else np.nan)
         cases.append(str(npos) + "/" + str(n) if n else "")
         near.append(float(s["Distance"].iloc[0]) if n else np.nan)
+        pos = s.loc[s["PO"] == 1, "Candidate"].tolist() if n else []
+        ponames.append((", ".join(pos[:3]) + (" +" + str(len(pos) - 3) + " more" if len(pos) > 3 else ""))
+                       if pos else "—")
     out["Similar_PO_Rate"] = rates
     out["Similar_Cases"] = cases
+    out["Similar_PO_Cases"] = ponames
     out["Similar_Nearest_Distance"] = near
     return out
 
@@ -672,7 +676,7 @@ def score_candidates(df, window_days: int = 30, anchor=None, location: int = 0, 
             "similar_k": int(sim_k), "similar_pool": sim_pool}
     display = ["Candidate", "Technology", "PO_Probability"]
     if "Similar_PO_Rate" in feats.columns:
-        display += ["Similar_PO_Rate", "Similar_Cases", "Similar_Nearest_Distance"]
+        display += ["Similar_PO_Rate", "Similar_Cases", "Similar_PO_Cases", "Similar_Nearest_Distance"]
     display += ["Segment", "Score_Source", "Already_Converted"] + \
                [c for c in cols if c not in ("Candidate", "Technology")]
     # hidden feature columns let the 'Similar cases' tab recompute neighbours for any row
@@ -768,7 +772,7 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
 
     _vcols = ["Candidate", "Technology", "PO_Probability"]
     if "Similar_PO_Rate" in scored.columns:
-        _vcols += ["Similar_PO_Rate", "Similar_Cases"]
+        _vcols += ["Similar_PO_Rate", "Similar_Cases", "Similar_PO_Cases"]
     _vcols += ["Segment", "Score_Source"]
     if show_conv and "Already_Converted" in scored.columns:
         _vcols.append("Already_Converted")
@@ -784,6 +788,9 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
         _cfg["Similar_Cases"] = st.column_config.TextColumn(
             "Similar outcomes", help="e.g. 3/5 = 3 of the 5 most similar training candidates got a PO (1); "
                                      "the other 2 did not (0). See the 'Similar cases' tab for who they are.")
+        _cfg["Similar_PO_Cases"] = st.column_config.TextColumn(
+            "Similar PO cases", help="Names of the similar past candidates who ACTUALLY GOT A PO (outcome 1). "
+                                     "'—' means none of the k neighbours got a PO.")
     st.dataframe(view, use_container_width=True, hide_index=True, column_config=_cfg)
     if "Similar_PO_Rate" in scored.columns:
         st.caption("**Similar PO rate** = share of the k=" + str(sim_k) + " nearest training candidates (same "
@@ -850,13 +857,28 @@ def render_po_prediction(all_case_df, key_prefix: str = "po", default_window: in
             m2.metric("Similar cases that got a PO", (str(_npos) + " of " + str(_nsim)) if _nsim else "—")
             m3.metric("Similar PO rate", format(_npos / _nsim, ".0%") if _nsim else "—")
             m4.metric("Distance to nearest case", format(float(_sim["Distance"].iloc[0]), ".2f") if _nsim else "—")
+            _yes = _sim.loc[_sim["PO"].eq(1), "Candidate"].tolist() if _nsim else []
+            _no = _sim.loc[_sim["PO"].eq(0), "Candidate"].tolist() if _nsim else []
+            st.markdown("**✅ Got a PO (" + str(len(_yes)) + " of " + str(_nsim) + "):** "
+                        + (", ".join(_yes) if _yes else "none")
+                        + "  \n**❌ Did not get a PO (" + str(len(_no)) + "):** "
+                        + (", ".join(_no) if _no else "none"))
+            _disp = _sim.copy()
+            _disp.insert(1, "Got PO", _disp["PO"].astype(bool))
+            _disp["Outcome"] = np.where(_disp["PO"].eq(1), "✅ PO (1)", "❌ No PO (0)")
             st.dataframe(
-                _sim[["Candidate", "Outcome", "Region", "Technology", "Distance", "Interviews", "Unique",
-                      "Final", "Assessments", "Converted", "Sent_All"]],
+                _disp[["Candidate", "Got PO", "Outcome", "PO", "Region", "Technology", "Distance", "Interviews",
+                       "Unique", "Final", "Assessments", "Converted", "Sent_All"]],
                 use_container_width=True, hide_index=True,
-                column_config={"Outcome": st.column_config.TextColumn(
-                    "PO outcome", help="Real label of that training candidate: PO (1) = received a PO, "
-                                       "No PO (0) = did not.")})
+                column_config={
+                    "Got PO": st.column_config.CheckboxColumn(
+                        "Got PO", help="Ticked = this similar candidate received a PO (label 1); "
+                                       "unticked = no PO on record (label 0)."),
+                    "Outcome": st.column_config.TextColumn(
+                        "PO outcome", help="Real label of that training candidate: PO (1) = received a PO, "
+                                           "No PO (0) = did not."),
+                    "PO": st.column_config.NumberColumn(
+                        "PO (1/0)", help="1 = received a PO, 0 = did not.")})
             _oc = (_sim["Outcome"].value_counts().reindex(["PO (1)", "No PO (0)"]).fillna(0)
                    .rename_axis("Outcome").reset_index(name="Cases"))
             _fig = px.bar(_oc, x="Outcome", y="Cases", color="Outcome", text="Cases",
